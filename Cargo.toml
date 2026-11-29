@@ -29,3 +29,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.17"
+
+# sqlite-loadable needs the extension ABI. rusqlite supplies the SQLite engine.
+[patch.crates-io]
+sqlite3ext-sys = { path = "vendor/sqlite3ext-sys" }

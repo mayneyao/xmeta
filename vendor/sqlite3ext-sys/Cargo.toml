@@ -1,0 +1,9 @@
+[package]
+name = "sqlite3ext-sys"
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Bindings-only adaptation of sqlite3ext-sys for xmeta"
+
+[build-dependencies]
+bindgen = "0.60.1"
