@@ -49,6 +49,33 @@ pub enum Command {
     Schema(SchemaArgs),
     /// Query a folder using the bundled SQLite engine and fs_meta extension.
     Query(QueryArgs),
+    /// Manage the derived attribute index cache for a folder.
+    Index(IndexArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct IndexArgs {
+    #[command(subcommand)]
+    pub command: IndexCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IndexCommand {
+    /// Build or incrementally synchronize the derived index for PATH.
+    Sync {
+        #[arg(default_value = ".", value_name = "PATH")]
+        path: PathBuf,
+    },
+    /// Show the derived index status for PATH.
+    Status {
+        #[arg(default_value = ".", value_name = "PATH")]
+        path: PathBuf,
+    },
+    /// Delete the derived index cache for PATH.
+    Clear {
+        #[arg(default_value = ".", value_name = "PATH")]
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -107,6 +134,12 @@ pub struct QueryArgs {
     /// Interrupt SQLite execution after this many milliseconds.
     #[arg(long, default_value_t = 10000, value_parser = clap::value_parser!(u32).range(1..))]
     pub timeout_ms: u32,
+    /// Derived attribute index mode: auto (incremental sync), cached (skip scan), or none.
+    #[arg(long, default_value = "auto", value_name = "MODE")]
+    pub index: String,
+    /// Skip incremental stat sync when the index was synced within this many milliseconds.
+    #[arg(long, default_value_t = 0, value_name = "MS")]
+    pub index_ttl: u64,
 }
 
 #[derive(Debug, Args)]

@@ -1,6 +1,13 @@
 use crate::fs_scanner::{lookup_file, scan_directory, FileInfo};
-use crate::meta::{clear_metadata, read_envelope, read_metadata, restore_envelope, write_metadata};
-use crate::schema::VTabConfig;
+use crate::index::{
+    custom_column_sql_name, decode_collation_name, Collation, ConstraintOp, IndexStore,
+    IndexedCursor, IndexedValue, PushedConstraint, QueryPlan,
+};
+use crate::meta::{
+    clear_metadata, read_envelope, read_metadata, read_metadata_nofollow, restore_envelope,
+    write_metadata,
+};
+use crate::schema::{IndexMode, VTabConfig};
 
 use sha2::{Digest, Sha256};
 use sqlite_loadable::api::{
@@ -254,18 +261,30 @@ pub struct FsMetaVTab {
     pub config: VTabConfig,
     pub attachment_prefix: PathBuf,
     database_uses_utf8: bool,
+    index: Option<IndexStore>,
+    active_cursors: usize,
     journal: Vec<(PathBuf, Option<Vec<u8>>)>,
     savepoints: BTreeMap<c_int, usize>,
+    dirty_rel_paths: Vec<String>,
+    dirty_savepoints: BTreeMap<c_int, usize>,
+}
+
+enum CursorBackend {
+    Vec {
+        rows: Vec<FileInfo>,
+        rowids: Vec<i64>,
+        current_idx: usize,
+        cached_meta: Option<HashMap<String, serde_json::Value>>,
+        cached_meta_idx: usize,
+    },
+    Indexed(IndexedCursor),
 }
 
 #[repr(C)]
 pub struct FsMetaCursor {
     pub base: sqlite3_vtab_cursor,
-    pub rows: Vec<FileInfo>,
-    pub rowids: Vec<i64>,
-    pub current_idx: usize,
-    pub cached_meta: Option<HashMap<String, serde_json::Value>>,
-    pub cached_meta_idx: usize,
+    backend: CursorBackend,
+    counted_active: bool,
 }
 
 unsafe extern "C" fn vtab_connect(
@@ -322,7 +341,7 @@ unsafe extern "C" fn vtab_connect(
     }) {
         Ok(c) => c,
         Err(err_msg) => {
-            let c_err = CString::new(err_msg).unwrap_or_default();
+            let c_err = CString::new(err_msg.replace('%', "%%")).unwrap_or_default();
             *pz_err = sqlite3ext_mprintf(c_err.as_ptr());
             return SQLITE_ERROR as c_int;
         }
@@ -339,6 +358,40 @@ unsafe extern "C" fn vtab_connect(
         return rc;
     }
 
+    let index = match &config.index_mode {
+        IndexMode::None => None,
+        IndexMode::Path(_) => {
+            match IndexStore::open(
+                config.root.clone(),
+                config.namespace.clone(),
+                config.ignore_patterns.clone(),
+                &config.index_mode,
+            )
+            .and_then(|mut store| {
+                store.ensure_columns(&config.custom_columns)?;
+                Ok(store)
+            }) {
+                Ok(store) => Some(store),
+                Err(err_msg) => {
+                    let c_err = CString::new(err_msg.replace('%', "%%")).unwrap_or_default();
+                    *pz_err = sqlite3ext_mprintf(c_err.as_ptr());
+                    return SQLITE_ERROR as c_int;
+                }
+            }
+        }
+        IndexMode::Auto | IndexMode::Cached => IndexStore::open(
+            config.root.clone(),
+            config.namespace.clone(),
+            config.ignore_patterns.clone(),
+            &config.index_mode,
+        )
+        .and_then(|mut store| {
+            store.ensure_columns(&config.custom_columns)?;
+            Ok(store)
+        })
+        .ok(),
+    };
+
     let vtab = Box::new(FsMetaVTab {
         base: sqlite3_vtab {
             pModule: std::ptr::null(),
@@ -348,8 +401,12 @@ unsafe extern "C" fn vtab_connect(
         config,
         attachment_prefix,
         database_uses_utf8: database_uses_utf8(db),
+        index,
+        active_cursors: 0,
         journal: Vec::new(),
         savepoints: BTreeMap::new(),
+        dirty_rel_paths: Vec::new(),
+        dirty_savepoints: BTreeMap::new(),
     });
 
     *pp_vtab = Box::into_raw(vtab) as *mut sqlite3_vtab;
@@ -372,10 +429,44 @@ unsafe extern "C" fn vtab_destroy(p: *mut sqlite3_vtab) -> c_int {
     vtab_disconnect(p)
 }
 
+fn column_to_index_sql(vtab: &FsMetaVTab, i_col: c_int) -> Option<(String, Option<String>, bool)> {
+    if i_col < 0 {
+        return None;
+    }
+    let col = i_col as usize;
+    match col {
+        COL__ID | COL_ID | COL_PATH => Some(("id".into(), None, false)),
+        COL_NAME => Some(("name".into(), None, false)),
+        COL_EXTENSION => Some(("extension".into(), None, false)),
+        COL_SIZE => Some(("size".into(), None, true)),
+        COL__CREATED_AT => Some(("created_at".into(), None, false)),
+        COL__UPDATED_AT | COL_MTIME => Some(("mtime".into(), None, false)),
+        COL_IS_DIR => Some(("is_dir".into(), None, true)),
+        _ if col >= SYSTEM_COLUMNS_COUNT => {
+            let custom_idx = col - SYSTEM_COLUMNS_COUNT;
+            let def = vtab.config.custom_columns.get(custom_idx)?;
+            let sql_name = format!("\"{}\"", custom_column_sql_name(&def.storage_key));
+            Some((sql_name, Some(def.storage_key.clone()), false))
+        }
+        _ => None,
+    }
+}
+
+unsafe fn sqlite_value_to_indexed(val: *mut sqlite3_value) -> IndexedValue {
+    match value_type(&val) {
+        ValueType::Null => IndexedValue::Null,
+        ValueType::Integer => IndexedValue::Integer(value_int64(&val)),
+        ValueType::Float => IndexedValue::Real(value_double(&val)),
+        ValueType::Text => IndexedValue::Text(value_text(&val).unwrap_or_default().to_owned()),
+        ValueType::Blob => IndexedValue::Unsupported,
+    }
+}
+
 unsafe extern "C" fn vtab_best_index(
     p_vtab: *mut sqlite3_vtab,
     p_idx_info: *mut sqlite3_index_info,
 ) -> c_int {
+    let vtab = &*(p_vtab as *const FsMetaVTab);
     let info = &mut *p_idx_info;
     let n_constraints = info.nConstraint as usize;
     let constraints = slice::from_raw_parts(info.aConstraint, n_constraints);
@@ -402,13 +493,153 @@ unsafe extern "C" fn vtab_best_index(
         info.idxNum = 1; // 1 represents point lookup
         info.estimatedCost = 1.0;
         info.estimatedRows = 1;
-    } else {
-        info.idxNum = 0; // 0 represents full scan
-        info.estimatedCost = 1000.0;
-        info.estimatedRows = 100;
+        return SQLITE_OK as c_int;
     }
 
-    if (*(p_vtab as *const FsMetaVTab)).database_uses_utf8 && info.nOrderBy > 0 {
+    if vtab.index.is_some() {
+        let mut pushed_constraints = Vec::new();
+        let mut next_arg_index: c_int = 1;
+        let mut has_selective = false;
+        let mut has_range = false;
+
+        for (i, c) in constraints.iter().enumerate() {
+            if c.usable == 0 {
+                continue;
+            }
+            let Some((col_sql, storage_key, is_numeric_sys)) = column_to_index_sql(vtab, c.iColumn)
+            else {
+                continue;
+            };
+
+            match c.op {
+                2 | 4 | 8 | 16 | 32 => {
+                    // Range ops on text/custom columns depend on UTF-8 BINARY ordering.
+                    if c.op != 2 && !vtab.database_uses_utf8 && !is_numeric_sys {
+                        continue;
+                    }
+                    let coll_ptr = crate::host_vtab_collation(p_idx_info, i as c_int);
+                    let Some(collation) = decode_collation_name(coll_ptr) else {
+                        continue;
+                    };
+                    if c.op != 2 && collation != Collation::Binary && !is_numeric_sys {
+                        continue;
+                    }
+                    let op = match c.op {
+                        2 => {
+                            has_selective = true;
+                            ConstraintOp::Eq
+                        }
+                        4 => {
+                            has_range = true;
+                            ConstraintOp::Gt
+                        }
+                        8 => {
+                            has_range = true;
+                            ConstraintOp::Le
+                        }
+                        16 => {
+                            has_range = true;
+                            ConstraintOp::Lt
+                        }
+                        32 => {
+                            has_range = true;
+                            ConstraintOp::Ge
+                        }
+                        _ => unreachable!(),
+                    };
+                    let arg_idx = (next_arg_index - 1) as usize;
+                    usages[i].argvIndex = next_arg_index;
+                    usages[i].omit = 0;
+                    next_arg_index += 1;
+                    pushed_constraints.push(PushedConstraint {
+                        affinity: storage_key.as_ref().map(|_| {
+                            vtab.config.custom_columns[c.iColumn as usize - SYSTEM_COLUMNS_COUNT]
+                                .data_type
+                                .clone()
+                        }),
+                        col_sql,
+                        op,
+                        collation,
+                        arg_index: Some(arg_idx),
+                    });
+                }
+                71 => {
+                    // SQLITE_INDEX_CONSTRAINT_ISNULL
+                    has_range = true;
+                    pushed_constraints.push(PushedConstraint {
+                        affinity: None,
+                        col_sql,
+                        op: ConstraintOp::IsNull,
+                        collation: Collation::Binary,
+                        arg_index: None,
+                    });
+                }
+                70 => {
+                    // SQLITE_INDEX_CONSTRAINT_ISNOTNULL
+                    has_range = true;
+                    pushed_constraints.push(PushedConstraint {
+                        affinity: None,
+                        col_sql,
+                        op: ConstraintOp::IsNotNull,
+                        collation: Collation::Binary,
+                        arg_index: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let mut order_by = Vec::new();
+        if vtab.database_uses_utf8 && info.nOrderBy > 0 {
+            let order = slice::from_raw_parts(info.aOrderBy, info.nOrderBy as usize);
+            let mut mapped = Vec::with_capacity(order.len());
+            let mut all_supported = true;
+            for term in order {
+                if let Some((col_sql, _, _)) = column_to_index_sql(vtab, term.iColumn) {
+                    mapped.push((col_sql, term.desc != 0));
+                } else {
+                    all_supported = false;
+                    break;
+                }
+            }
+            if all_supported {
+                order_by = mapped;
+                info.orderByConsumed = 1;
+            }
+        }
+
+        let plan = QueryPlan {
+            constraints: pushed_constraints,
+            order_by,
+        };
+        let Ok(allocation) = sqlite_loadable::api::mprintf(&serde_json::to_string(&plan).unwrap())
+        else {
+            return 7; // SQLITE_NOMEM
+        };
+        info.idxStr = allocation;
+        info.needToFreeIdxStr = 1;
+        info.idxNum = 2; // 2 represents indexed query plan
+        if has_selective {
+            info.estimatedCost = 10.0;
+            info.estimatedRows = 20;
+        } else if has_range {
+            info.estimatedCost = 50.0;
+            info.estimatedRows = 50;
+        } else if info.orderByConsumed != 0 {
+            info.estimatedCost = 100.0;
+            info.estimatedRows = 100;
+        } else {
+            info.estimatedCost = 500.0;
+            info.estimatedRows = 100;
+        }
+        return SQLITE_OK as c_int;
+    }
+
+    info.idxNum = 0; // 0 represents full scan
+    info.estimatedCost = 1000.0;
+    info.estimatedRows = 100;
+
+    if vtab.database_uses_utf8 && info.nOrderBy > 0 {
         let order = slice::from_raw_parts(info.aOrderBy, info.nOrderBy as usize);
         if order.iter().all(|term| supports_system_sort(term.iColumn)) {
             let terms: Vec<(usize, bool)> = order
@@ -437,21 +668,80 @@ unsafe extern "C" fn vtab_open(
         base: sqlite3_vtab_cursor {
             pVtab: std::ptr::null_mut(),
         },
-        rows: Vec::new(),
-        rowids: Vec::new(),
-        current_idx: 0,
-        cached_meta: None,
-        cached_meta_idx: usize::MAX,
+        backend: CursorBackend::Vec {
+            rows: Vec::new(),
+            rowids: Vec::new(),
+            current_idx: 0,
+            cached_meta: None,
+            cached_meta_idx: usize::MAX,
+        },
+        counted_active: false,
     });
     *pp_cursor = Box::into_raw(cursor) as *mut sqlite3_vtab_cursor;
     SQLITE_OK as c_int
 }
 
+unsafe fn release_cursor_active(cursor: &mut FsMetaCursor) {
+    if cursor.counted_active {
+        if !cursor.base.pVtab.is_null() {
+            let vtab = &mut *(cursor.base.pVtab as *mut FsMetaVTab);
+            vtab.active_cursors = vtab.active_cursors.saturating_sub(1);
+        }
+        cursor.counted_active = false;
+    }
+}
+
 unsafe extern "C" fn vtab_close(p_cursor: *mut sqlite3_vtab_cursor) -> c_int {
     if !p_cursor.is_null() {
-        let _ = Box::from_raw(p_cursor as *mut FsMetaCursor);
+        let mut cursor = Box::from_raw(p_cursor as *mut FsMetaCursor);
+        release_cursor_active(&mut cursor);
+        drop(cursor);
     }
     SQLITE_OK as c_int
+}
+
+fn compare_indexed_value(a: &IndexedValue, b: &IndexedValue) -> std::cmp::Ordering {
+    fn rank(v: &IndexedValue) -> u8 {
+        match v {
+            IndexedValue::Null | IndexedValue::Unsupported => 0,
+            IndexedValue::Integer(_) | IndexedValue::Real(_) => 1,
+            IndexedValue::Text(_) => 2,
+        }
+    }
+    let ra = rank(a);
+    let rb = rank(b);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a, b) {
+        (IndexedValue::Null, IndexedValue::Null) => std::cmp::Ordering::Equal,
+        (IndexedValue::Integer(x), IndexedValue::Integer(y)) => x.cmp(y),
+        (IndexedValue::Real(x), IndexedValue::Real(y)) => x.total_cmp(y),
+        (IndexedValue::Integer(x), IndexedValue::Real(y)) => (*x as f64).total_cmp(y),
+        (IndexedValue::Real(x), IndexedValue::Integer(y)) => x.total_cmp(&(*y as f64)),
+        (IndexedValue::Text(x), IndexedValue::Text(y)) => x.cmp(y),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+fn json_val_to_indexed(val: &serde_json::Value) -> IndexedValue {
+    match val {
+        serde_json::Value::Null => IndexedValue::Null,
+        serde_json::Value::Bool(b) => IndexedValue::Integer(if *b { 1 } else { 0 }),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                IndexedValue::Integer(i)
+            } else if let Some(f) = n.as_f64() {
+                IndexedValue::Real(f)
+            } else {
+                IndexedValue::Null
+            }
+        }
+        serde_json::Value::String(s) => IndexedValue::Text(s.clone()),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            IndexedValue::Text(serde_json::to_string(val).unwrap_or_default())
+        }
+    }
 }
 
 unsafe extern "C" fn vtab_filter(
@@ -464,23 +754,146 @@ unsafe extern "C" fn vtab_filter(
     let cursor = &mut *(p_cursor as *mut FsMetaCursor);
     let vtab = &mut *((*p_cursor).pVtab as *mut FsMetaVTab);
 
-    cursor.rows.clear();
-    cursor.rowids.clear();
-    cursor.current_idx = 0;
-    cursor.cached_meta = None;
-    cursor.cached_meta_idx = usize::MAX;
+    release_cursor_active(cursor);
+
+    if idx_num == 2 && !idx_str.is_null() {
+        let plan: QueryPlan = serde_json::from_slice(CStr::from_ptr(idx_str).to_bytes()).unwrap();
+
+        if vtab.journal.is_empty() {
+            if let Some(store) = vtab.index.as_mut() {
+                let raw_args = if argc > 0 {
+                    slice::from_raw_parts(argv, argc as usize)
+                } else {
+                    &[]
+                };
+                let arg_vals: Vec<IndexedValue> = raw_args
+                    .iter()
+                    .map(|&v| sqlite_value_to_indexed(v))
+                    .collect();
+
+                let sync_ok = if vtab.active_cursors == 0 {
+                    store
+                        .sync(&vtab.config.index_mode, vtab.config.index_ttl_ms)
+                        .is_ok()
+                } else {
+                    true
+                };
+                if sync_ok {
+                    if let Ok(idx_cursor) =
+                        store.open_cursor(&plan, &arg_vals, &vtab.config.custom_columns)
+                    {
+                        cursor.backend = CursorBackend::Indexed(idx_cursor);
+                        vtab.active_cursors += 1;
+                        cursor.counted_active = true;
+                        return SQLITE_OK as c_int;
+                    }
+                }
+            }
+        }
+
+        // Fallback for uncommitted writes inside an active transaction or index error:
+        // live scan and honor plan.order_by in memory so orderByConsumed=1 holds.
+        let mut rows = scan_directory(&vtab.config.root, &vtab.config.ignore_patterns);
+        let mut rowids = Vec::new();
+        if !plan.order_by.is_empty() {
+            let mut key_map: HashMap<String, String> = HashMap::new();
+            for col in &vtab.config.custom_columns {
+                key_map.insert(
+                    format!("\"{}\"", custom_column_sql_name(&col.storage_key)),
+                    col.storage_key.clone(),
+                );
+            }
+            let needs_meta = plan
+                .order_by
+                .iter()
+                .any(|(col, _)| key_map.contains_key(col));
+            let metas: Vec<Option<HashMap<String, serde_json::Value>>> = if needs_meta {
+                rows.iter()
+                    .map(|f| {
+                        read_metadata_nofollow(
+                            &vtab.config.root.join(&f.rel_path),
+                            &vtab.config.namespace,
+                        )
+                        .ok()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut indexed: Vec<usize> = (0..rows.len()).collect();
+            indexed.sort_by(|&ia, &ib| {
+                let a = &rows[ia];
+                let b = &rows[ib];
+                for (col_sql, descending) in &plan.order_by {
+                    let ordering = match col_sql.as_str() {
+                        "id" => a.rel_path.cmp(&b.rel_path),
+                        "name" => a.filename.cmp(&b.filename),
+                        "extension" => a.extension.cmp(&b.extension),
+                        "size" => (a.size as i64).cmp(&(b.size as i64)),
+                        "created_at" => a.created_at_iso.cmp(&b.created_at_iso),
+                        "mtime" => a.mtime_iso.cmp(&b.mtime_iso),
+                        "is_dir" => a.is_dir.cmp(&b.is_dir),
+                        other => {
+                            if let Some(storage_key) = key_map.get(other) {
+                                let va = metas
+                                    .get(ia)
+                                    .and_then(|m| m.as_ref())
+                                    .and_then(|m| m.get(storage_key))
+                                    .map(json_val_to_indexed)
+                                    .unwrap_or(IndexedValue::Null);
+                                let vb = metas
+                                    .get(ib)
+                                    .and_then(|m| m.as_ref())
+                                    .and_then(|m| m.get(storage_key))
+                                    .map(json_val_to_indexed)
+                                    .unwrap_or(IndexedValue::Null);
+                                compare_indexed_value(&va, &vb)
+                            } else {
+                                std::cmp::Ordering::Equal
+                            }
+                        }
+                    };
+                    if !ordering.is_eq() {
+                        return if *descending {
+                            ordering.reverse()
+                        } else {
+                            ordering
+                        };
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+            let mut sorted_rows = Vec::with_capacity(rows.len());
+            for idx in indexed {
+                rowids.push((idx + 1) as i64);
+                sorted_rows.push(rows[idx].clone());
+            }
+            rows = sorted_rows;
+        }
+        cursor.backend = CursorBackend::Vec {
+            rows,
+            rowids,
+            current_idx: 0,
+            cached_meta: None,
+            cached_meta_idx: usize::MAX,
+        };
+        return SQLITE_OK as c_int;
+    }
+
+    let mut rows = Vec::new();
+    let mut rowids = Vec::new();
 
     if idx_num == 1 && argc > 0 {
         // Point lookup
         let arg0 = *argv;
         if let Ok(id_str) = value_text(&arg0) {
             if let Some(file_info) = lookup_file(&vtab.config.root, id_str) {
-                cursor.rows.push(file_info);
+                rows.push(file_info);
             }
         }
     } else {
         // Full directory scan
-        cursor.rows = scan_directory(&vtab.config.root, &vtab.config.ignore_patterns);
+        rows = scan_directory(&vtab.config.root, &vtab.config.ignore_patterns);
     }
 
     if !idx_str.is_null() {
@@ -488,7 +901,7 @@ unsafe extern "C" fn vtab_filter(
             serde_json::from_slice(CStr::from_ptr(idx_str).to_bytes()).unwrap();
         // A stable sort retains enumeration order for equal keys. Do not apply
         // LIMIT/OFFSET here: SQLite must still evaluate every residual filter.
-        let mut indexed: Vec<_> = cursor.rows.drain(..).enumerate().collect();
+        let mut indexed: Vec<_> = rows.drain(..).enumerate().collect();
         indexed.sort_by(|(_, a), (_, b)| {
             for &(column, descending) in &terms {
                 let ordering = compare_system_column(a, b, column);
@@ -503,58 +916,87 @@ unsafe extern "C" fn vtab_filter(
             std::cmp::Ordering::Equal
         });
         for (original_index, file) in indexed {
-            cursor.rowids.push((original_index + 1) as i64);
-            cursor.rows.push(file);
+            rowids.push((original_index + 1) as i64);
+            rows.push(file);
         }
     }
+
+    cursor.backend = CursorBackend::Vec {
+        rows,
+        rowids,
+        current_idx: 0,
+        cached_meta: None,
+        cached_meta_idx: usize::MAX,
+    };
 
     SQLITE_OK as c_int
 }
 
 unsafe extern "C" fn vtab_next(p_cursor: *mut sqlite3_vtab_cursor) -> c_int {
     let cursor = &mut *(p_cursor as *mut FsMetaCursor);
-    cursor.current_idx += 1;
-    SQLITE_OK as c_int
+    match &mut cursor.backend {
+        CursorBackend::Vec { current_idx, .. } => {
+            *current_idx += 1;
+            SQLITE_OK as c_int
+        }
+        CursorBackend::Indexed(idx_cursor) => {
+            if idx_cursor.step().is_ok() {
+                SQLITE_OK as c_int
+            } else {
+                SQLITE_ERROR as c_int
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn vtab_eof(p_cursor: *mut sqlite3_vtab_cursor) -> c_int {
     let cursor = &*(p_cursor as *mut FsMetaCursor);
-    if cursor.current_idx >= cursor.rows.len() {
-        1
-    } else {
-        0
+    match &cursor.backend {
+        CursorBackend::Vec {
+            rows, current_idx, ..
+        } => {
+            if *current_idx >= rows.len() {
+                1
+            } else {
+                0
+            }
+        }
+        CursorBackend::Indexed(idx_cursor) => {
+            if idx_cursor.is_eof() {
+                1
+            } else {
+                0
+            }
+        }
     }
 }
 
-unsafe extern "C" fn vtab_column(
-    p_cursor: *mut sqlite3_vtab_cursor,
+unsafe fn emit_system_column(
+    vtab: &FsMetaVTab,
+    file: &FileInfo,
+    col: usize,
     ctx: *mut sqlite3_context,
-    i_col: c_int,
-) -> c_int {
-    let cursor = &mut *(p_cursor as *mut FsMetaCursor);
-    let vtab = &*(cursor.base.pVtab as *mut FsMetaVTab);
-
-    if cursor.current_idx >= cursor.rows.len() {
-        result_null(ctx);
-        return SQLITE_OK as c_int;
-    }
-
-    let file = &cursor.rows[cursor.current_idx];
-    let col = i_col as usize;
-
+) -> bool {
     match col {
         COL__ID | COL_ID | COL_PATH => {
             let _ = result_text(ctx, &file.rel_path);
+            true
         }
         COL_NAME => {
             let _ = result_text(ctx, &file.filename);
+            true
         }
-        COL_EXTENSION if file.extension.is_empty() => result_null(ctx),
+        COL_EXTENSION if file.extension.is_empty() => {
+            result_null(ctx);
+            true
+        }
         COL_EXTENSION => {
             let _ = result_text(ctx, &file.extension);
+            true
         }
         COL_SIZE => {
             result_int64(ctx, file.size as i64);
+            true
         }
         COL__CREATED_AT => {
             if let Some(created_at) = &file.created_at_iso {
@@ -562,12 +1004,15 @@ unsafe extern "C" fn vtab_column(
             } else {
                 result_null(ctx);
             }
+            true
         }
         COL__UPDATED_AT | COL_MTIME => {
             let _ = result_text(ctx, &file.mtime_iso);
+            true
         }
         COL_IS_DIR => {
             result_int(ctx, if file.is_dir { 1 } else { 0 });
+            true
         }
         COL_FILE => {
             if file.is_dir {
@@ -587,6 +1032,7 @@ unsafe extern "C" fn vtab_column(
                 );
                 let _ = result_text(ctx, &entry);
             }
+            true
         }
         COL_MIMETYPE | COL_MIME_TYPE => {
             if file.is_dir {
@@ -595,22 +1041,76 @@ unsafe extern "C" fn vtab_column(
                 let media_type = guess_media_type(&file.extension);
                 let _ = result_text(ctx, media_type);
             }
+            true
         }
-        COL_REMOVE_KEY => result_null(ctx),
-        _ => {
+        COL_REMOVE_KEY => {
+            result_null(ctx);
+            true
+        }
+        _ => false,
+    }
+}
+
+unsafe extern "C" fn vtab_column(
+    p_cursor: *mut sqlite3_vtab_cursor,
+    ctx: *mut sqlite3_context,
+    i_col: c_int,
+) -> c_int {
+    let cursor = &mut *(p_cursor as *mut FsMetaCursor);
+    let vtab = &*(cursor.base.pVtab as *mut FsMetaVTab);
+    let col = i_col as usize;
+
+    match &mut cursor.backend {
+        CursorBackend::Indexed(idx_cursor) => {
+            let Some((file, custom_vals)) = idx_cursor.current.as_ref() else {
+                result_null(ctx);
+                return SQLITE_OK as c_int;
+            };
+            if emit_system_column(vtab, file, col, ctx) {
+                return SQLITE_OK as c_int;
+            }
+            let custom_idx = col - SYSTEM_COLUMNS_COUNT;
+            if let Some(val) = custom_vals.get(custom_idx) {
+                match val {
+                    IndexedValue::Null | IndexedValue::Unsupported => result_null(ctx),
+                    IndexedValue::Integer(i) => result_int64(ctx, *i),
+                    IndexedValue::Real(f) => result_double(ctx, *f),
+                    IndexedValue::Text(s) => {
+                        let _ = result_text(ctx, s);
+                    }
+                }
+            } else {
+                result_null(ctx);
+            }
+        }
+        CursorBackend::Vec {
+            rows,
+            current_idx,
+            cached_meta,
+            cached_meta_idx,
+            ..
+        } => {
+            if *current_idx >= rows.len() {
+                result_null(ctx);
+                return SQLITE_OK as c_int;
+            }
+            let file = &rows[*current_idx];
+            if emit_system_column(vtab, file, col, ctx) {
+                return SQLITE_OK as c_int;
+            }
             // User-defined custom metadata column
             let custom_idx = col - SYSTEM_COLUMNS_COUNT;
             if custom_idx < vtab.config.custom_columns.len() {
                 let col_name = &vtab.config.custom_columns[custom_idx].storage_key;
 
                 // Lazily load metadata for the current file if not cached
-                if cursor.cached_meta_idx != cursor.current_idx {
+                if *cached_meta_idx != *current_idx {
                     let full_path = vtab.config.root.join(&file.rel_path);
-                    cursor.cached_meta = read_metadata(&full_path, &vtab.config.namespace).ok();
-                    cursor.cached_meta_idx = cursor.current_idx;
+                    *cached_meta = read_metadata_nofollow(&full_path, &vtab.config.namespace).ok();
+                    *cached_meta_idx = *current_idx;
                 }
 
-                if let Some(ref meta) = cursor.cached_meta {
+                if let Some(ref meta) = cached_meta {
                     if let Some(val) = meta.get(col_name) {
                         match val {
                             serde_json::Value::Null => result_null(ctx),
@@ -645,11 +1145,17 @@ unsafe extern "C" fn vtab_column(
 
 unsafe extern "C" fn vtab_rowid(p_cursor: *mut sqlite3_vtab_cursor, p_rowid: *mut i64) -> c_int {
     let cursor = &*(p_cursor as *mut FsMetaCursor);
-    *p_rowid = cursor
-        .rowids
-        .get(cursor.current_idx)
-        .copied()
-        .unwrap_or((cursor.current_idx + 1) as i64);
+    *p_rowid = match &cursor.backend {
+        CursorBackend::Vec {
+            rowids,
+            current_idx,
+            ..
+        } => rowids
+            .get(*current_idx)
+            .copied()
+            .unwrap_or((*current_idx + 1) as i64),
+        CursorBackend::Indexed(idx_cursor) => idx_cursor.rowid,
+    };
     SQLITE_OK as c_int
 }
 
@@ -684,6 +1190,9 @@ unsafe extern "C" fn vtab_update(
                 std::fs::remove_file(full_path)
             };
             return if result.is_ok() {
+                if let Some(store) = vtab.index.as_mut() {
+                    let _ = store.upsert_path(rel_path);
+                }
                 SQLITE_OK
             } else {
                 SQLITE_ERROR
@@ -693,6 +1202,7 @@ unsafe extern "C" fn vtab_update(
             return SQLITE_ERROR;
         };
         vtab.journal.push((full_path.clone(), before));
+        vtab.dirty_rel_paths.push(rel_path.to_string());
         if clear_metadata(&full_path, &vtab.config.namespace).is_err() {
             return SQLITE_ERROR;
         }
@@ -743,6 +1253,7 @@ unsafe extern "C" fn vtab_update(
                     return SQLITE_OK;
                 }
                 vtab.journal.push((full_path.clone(), before));
+                vtab.dirty_rel_paths.push(rel_path.to_string());
                 return if write_metadata(&full_path, &vtab.config.namespace, &meta).is_ok() {
                     SQLITE_OK
                 } else {
@@ -790,6 +1301,7 @@ unsafe extern "C" fn vtab_update(
         }
 
         vtab.journal.push((full_path.clone(), before));
+        vtab.dirty_rel_paths.push(rel_path.to_string());
         if write_metadata(&full_path, &vtab.config.namespace, &meta).is_err() {
             return SQLITE_ERROR as c_int;
         }
@@ -810,6 +1322,20 @@ unsafe extern "C" fn vtab_commit(p: *mut sqlite3_vtab) -> c_int {
     let vtab = &mut *(p as *mut FsMetaVTab);
     vtab.journal.clear();
     vtab.savepoints.clear();
+    vtab.dirty_savepoints.clear();
+    if !vtab.dirty_rel_paths.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        let dirty: Vec<String> = vtab
+            .dirty_rel_paths
+            .drain(..)
+            .filter(|p| seen.insert(p.clone()))
+            .collect();
+        if let Some(store) = vtab.index.as_mut() {
+            for rel_path in dirty {
+                let _ = store.upsert_path(&rel_path);
+            }
+        }
+    }
     SQLITE_OK
 }
 fn restore_to(vtab: &mut FsMetaVTab, offset: usize) -> c_int {
@@ -836,17 +1362,20 @@ unsafe extern "C" fn vtab_rollback(p: *mut sqlite3_vtab) -> c_int {
     let vtab = &mut *(p as *mut FsMetaVTab);
     let rc = restore_to(vtab, 0);
     vtab.savepoints.clear();
+    vtab.dirty_rel_paths.clear();
+    vtab.dirty_savepoints.clear();
     rc
 }
 unsafe extern "C" fn vtab_savepoint(p: *mut sqlite3_vtab, id: c_int) -> c_int {
     let vtab = &mut *(p as *mut FsMetaVTab);
     vtab.savepoints.insert(id, vtab.journal.len());
+    vtab.dirty_savepoints.insert(id, vtab.dirty_rel_paths.len());
     SQLITE_OK
 }
 unsafe extern "C" fn vtab_release(p: *mut sqlite3_vtab, id: c_int) -> c_int {
-    (&mut *(p as *mut FsMetaVTab))
-        .savepoints
-        .retain(|key, _| *key < id);
+    let vtab = &mut *(p as *mut FsMetaVTab);
+    vtab.savepoints.retain(|key, _| *key < id);
+    vtab.dirty_savepoints.retain(|key, _| *key < id);
     SQLITE_OK
 }
 unsafe extern "C" fn vtab_rollback_to(p: *mut sqlite3_vtab, id: c_int) -> c_int {
@@ -854,6 +1383,9 @@ unsafe extern "C" fn vtab_rollback_to(p: *mut sqlite3_vtab, id: c_int) -> c_int 
     let offset = vtab.savepoints.get(&id).copied().unwrap_or(0);
     let rc = restore_to(vtab, offset);
     vtab.savepoints.retain(|key, _| *key <= id);
+    let dirty_offset = vtab.dirty_savepoints.get(&id).copied().unwrap_or(0);
+    vtab.dirty_rel_paths.truncate(dirty_offset);
+    vtab.dirty_savepoints.retain(|key, _| *key <= id);
     rc
 }
 
@@ -918,11 +1450,15 @@ mod tests {
             config: VTabConfig::parse(&["root='.'".into()]).unwrap(),
             attachment_prefix: PathBuf::new(),
             database_uses_utf8: true,
+            index: None,
+            active_cursors: 0,
             journal: vec![
                 (file.clone(), Some(b"{\"rating\":4}".to_vec())),
                 (root.path().join("missing.txt"), Some(b"{}".to_vec())),
             ],
             savepoints: BTreeMap::new(),
+            dirty_rel_paths: Vec::new(),
+            dirty_savepoints: BTreeMap::new(),
         };
         restore_envelope(&file, &vtab.config.namespace, Some(b"{\"rating\":1}")).unwrap();
         assert_eq!(restore_to(&mut vtab, 0), SQLITE_ERROR);

@@ -14,6 +14,57 @@ pub struct FileInfo {
     pub is_dir: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryStat {
+    pub dev: i64,
+    pub ino: i64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScannedEntry {
+    pub info: FileInfo,
+    pub stat: EntryStat,
+}
+
+fn entry_stat(metadata: &std::fs::Metadata) -> EntryStat {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        EntryStat {
+            dev: metadata.dev() as i64,
+            ino: metadata.ino() as i64,
+            size: metadata.len(),
+            mtime_sec: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime_sec: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let (mtime_sec, mtime_nsec) = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+            .unwrap_or((0, 0));
+        EntryStat {
+            dev: 0,
+            ino: 0,
+            size: metadata.len(),
+            mtime_sec,
+            mtime_nsec,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+        }
+    }
+}
+
 /// Normalizes a path to POSIX forward slashes.
 pub fn to_posix_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
@@ -61,8 +112,8 @@ fn is_supported_entry(metadata: &std::fs::Metadata) -> bool {
     metadata.is_file() || metadata.is_dir()
 }
 
-/// Scans descendants of root, returning regular files and directories.
-pub fn scan_directory(root: &Path, ignore_patterns: &[String]) -> Vec<FileInfo> {
+/// Scans descendants of root, returning regular files and directories with stat fingerprints.
+pub fn scan_directory_with_stats(root: &Path, ignore_patterns: &[String]) -> Vec<ScannedEntry> {
     // Strip trailing separators and `.` before inspecting the final entry, so
     // lstat does not resolve a directory symlink due to the path spelling.
     let normalized_root = root.components().collect::<std::path::PathBuf>();
@@ -83,16 +134,25 @@ pub fn scan_directory(root: &Path, ignore_patterns: &[String]) -> Vec<FileInfo> 
                 return true;
             }
             let name = entry.file_name().to_string_lossy();
-            !should_ignore(&name, ignore_patterns)
-                && entry.metadata().is_ok_and(|m| is_supported_entry(&m))
+            if should_ignore(&name, ignore_patterns) {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                let ft = entry.file_type();
+                !ft.is_symlink() && (ft.is_file() || ft.is_dir())
+            }
+            #[cfg(not(unix))]
+            {
+                entry.metadata().is_ok_and(|m| is_supported_entry(&m))
+            }
         });
 
     for entry in walker.filter_map(Result::ok) {
         if entry.path() == root {
             continue;
         }
-        // WalkDir caches Windows enumeration metadata, which can lag behind
-        // directory writes. Use fresh no-follow stats, as point lookups do.
+        // Single no-follow stat per entry (also avoids stale Windows enumeration cache).
         let metadata = match entry.path().symlink_metadata() {
             Ok(m) => m,
             Err(_) => continue,
@@ -108,15 +168,26 @@ pub fn scan_directory(root: &Path, ignore_patterns: &[String]) -> Vec<FileInfo> 
         };
         let rel_path = to_posix_path(rel);
         if let Some(info) = entry_info(entry.path(), rel_path, &metadata) {
-            results.push(info);
+            results.push(ScannedEntry {
+                info,
+                stat: entry_stat(&metadata),
+            });
         }
     }
 
     results
 }
 
-/// Looks up a single descendant file or directory by relative path safely.
-pub fn lookup_file(root: &Path, rel_path: &str) -> Option<FileInfo> {
+/// Scans descendants of root, returning regular files and directories.
+pub fn scan_directory(root: &Path, ignore_patterns: &[String]) -> Vec<FileInfo> {
+    scan_directory_with_stats(root, ignore_patterns)
+        .into_iter()
+        .map(|entry| entry.info)
+        .collect()
+}
+
+/// Looks up a single descendant file or directory by relative path safely, including stat fingerprint.
+pub fn lookup_file_with_stat(root: &Path, rel_path: &str) -> Option<ScannedEntry> {
     let normalized_root = root.components().collect::<std::path::PathBuf>();
     let root = normalized_root.as_path();
     if !is_safe_rel_path(rel_path)
@@ -143,7 +214,16 @@ pub fn lookup_file(root: &Path, rel_path: &str) -> Option<FileInfo> {
         return None;
     }
 
-    entry_info(&target, rel_path.to_string(), &metadata)
+    let info = entry_info(&target, rel_path.to_string(), &metadata)?;
+    Some(ScannedEntry {
+        info,
+        stat: entry_stat(&metadata),
+    })
+}
+
+/// Looks up a single descendant file or directory by relative path safely.
+pub fn lookup_file(root: &Path, rel_path: &str) -> Option<FileInfo> {
+    lookup_file_with_stat(root, rel_path).map(|entry| entry.info)
 }
 
 fn entry_info(path: &Path, rel_path: String, metadata: &std::fs::Metadata) -> Option<FileInfo> {

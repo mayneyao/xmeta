@@ -1,8 +1,8 @@
-# xmeta 0.6.3
+# xmeta 0.7.0
 
-## Fixes
+## Attribute indexes
 
-- Return SQL `NULL` in the `extension` column for directories and files without a suffix, so `extension IS NULL` finds both when filtering a folder table.
-- Preserve SQLite's NULL ordering for sorted and paginated results.
-
-Queries that matched an empty extension with `extension = ''` should use `extension IS NULL`. Existing properties and folder schemas require no migration.
+- Filter and sort file properties using a persistent local SQLite index. File properties continue to live in native metadata on each file.
+- Use `xmeta index sync PATH` to build or refresh an index and `xmeta query PATH --index cached` to query the last synchronized state. Use `xmeta index status PATH` to inspect it or `xmeta index clear PATH` to remove it.
+- The default `auto` mode checks the directory for changes before indexed scans. Use `--index none` for a live scan. Queries by exact file path read directly from the filesystem.
+- Explicit index paths are bound to their directory, namespace and ignore rules. Opening an unrelated file or an incompatible cache reports an error.

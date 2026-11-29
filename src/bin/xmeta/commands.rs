@@ -1,5 +1,6 @@
 use crate::args::{
-    ClearArgs, Cli, Command, ConfigArgs, ConfigCommand, GetArgs, PatchArgs, SetArgs, UnsetArgs,
+    ClearArgs, Cli, Command, ConfigArgs, ConfigCommand, GetArgs, IndexArgs, IndexCommand,
+    PatchArgs, SetArgs, UnsetArgs,
 };
 use crate::config;
 use crate::error::{CliError, CliErrorKind};
@@ -39,6 +40,7 @@ fn run_inner(cli: Cli) -> Result<(), CliError> {
                 Command::Clear(args) => clear(&namespace, args),
                 Command::Schema(args) => crate::schema_command::run(&namespace, json, args),
                 Command::Query(args) => crate::query::run(&namespace, json, args),
+                Command::Index(args) => index_command(&namespace, json, args),
                 Command::Config(_) => unreachable!(),
             }
         }
@@ -53,12 +55,96 @@ fn command_target(command: &Command) -> Option<&Path> {
         Command::Patch(args) => Some(&args.path),
         Command::Clear(args) => Some(&args.path),
         Command::Query(args) => Some(&args.path),
+        Command::Index(args) => Some(match &args.command {
+            IndexCommand::Sync { path }
+            | IndexCommand::Status { path }
+            | IndexCommand::Clear { path } => path,
+        }),
         Command::Schema(args) => Some(match &args.command {
             crate::args::SchemaCommand::Get { path }
             | crate::args::SchemaCommand::Set { path, .. }
             | crate::args::SchemaCommand::Clear { path } => path,
         }),
         Command::Config(_) => None,
+    }
+}
+
+fn index_command(namespace: &str, json_output: bool, args: IndexArgs) -> Result<(), CliError> {
+    match args.command {
+        IndexCommand::Sync { path } => {
+            let schema = fs_meta::folder_schema::read(&path, namespace)
+                .map_err(|error| CliError::from_property(&path, namespace, error))?;
+            let columns = schema
+                .columns()
+                .map_err(|error| CliError::invalid(error).with_path(&path))?;
+            let root = fs::canonicalize(&path).map_err(|error| CliError::input_io(&path, error))?;
+            let ignores = vec![
+                "node_modules".to_string(),
+                "target".to_string(),
+                ".git".to_string(),
+                ".graft".to_string(),
+            ];
+            let mut store = fs_meta::index::IndexStore::open(
+                root,
+                namespace.to_string(),
+                ignores,
+                &fs_meta::schema::IndexMode::Auto,
+            )
+            .map_err(|error| CliError::invalid(error).with_path(&path))?;
+            store
+                .ensure_columns(&columns)
+                .map_err(|error| CliError::invalid(error).with_path(&path))?;
+            let stats = store
+                .sync(&fs_meta::schema::IndexMode::Auto, 0)
+                .map_err(|error| CliError::invalid(error).with_path(&path))?;
+            if json_output {
+                output::json(&serde_json::to_value(&stats).unwrap(), true)
+            } else {
+                output::text_lines(&[
+                    format!("db: {}", stats.db_path),
+                    format!(
+                        "total: {} (added: {}, updated: {}, removed: {}) in {:.2} ms",
+                        stats.total, stats.added, stats.updated, stats.removed, stats.elapsed_ms
+                    ),
+                ])
+            }
+        }
+        IndexCommand::Status { path } => {
+            let root = fs::canonicalize(&path).map_err(|error| CliError::input_io(&path, error))?;
+            let st = fs_meta::index::status(&root, namespace)
+                .map_err(|error| CliError::invalid(error).with_path(&path))?;
+            if json_output {
+                output::json(&serde_json::to_value(&st).unwrap(), true)
+            } else {
+                output::text_lines(&[
+                    format!("db: {}", st.db_path),
+                    format!("exists: {}", st.exists),
+                    format!("entries: {}", st.entries),
+                    format!("size_bytes: {}", st.size_bytes),
+                    format!(
+                        "indexed_columns: {}",
+                        if st.indexed_columns.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            st.indexed_columns.join(", ")
+                        }
+                    ),
+                ])
+            }
+        }
+        IndexCommand::Clear { path } => {
+            let root = fs::canonicalize(&path).map_err(|error| CliError::input_io(&path, error))?;
+            let db_path = fs_meta::index::clear(&root, namespace)
+                .map_err(|error| CliError::invalid(error).with_path(&path))?;
+            if json_output {
+                output::json(
+                    &serde_json::json!({ "cleared": true, "db_path": db_path.to_string_lossy() }),
+                    true,
+                )
+            } else {
+                output::text_lines(&[format!("cleared: {}", db_path.display())])
+            }
+        }
     }
 }
 
@@ -241,6 +327,9 @@ fn set(namespace: &str, json_output: bool, args: SetArgs) -> Result<(), CliError
         properties::patch(&args.path, namespace, values, &[])
     };
     let result = result.map_err(|error| CliError::from_property(&args.path, namespace, error))?;
+    if !args.dry_run {
+        fs_meta::index::write_through_for_target(&args.path, namespace);
+    }
 
     if args.dry_run || args.print {
         output::json(&Value::Object(result), json_output)?;
@@ -274,6 +363,9 @@ fn unset(namespace: &str, json_output: bool, args: UnsetArgs) -> Result<(), CliE
         properties::patch(&args.path, namespace, Map::new(), &args.keys)
     };
     let result = result.map_err(|error| CliError::from_property(&args.path, namespace, error))?;
+    if !args.dry_run {
+        fs_meta::index::write_through_for_target(&args.path, namespace);
+    }
 
     if args.dry_run || args.print {
         output::json(&Value::Object(result), json_output)?;
@@ -325,6 +417,9 @@ fn patch(namespace: &str, json_output: bool, args: PatchArgs) -> Result<(), CliE
         };
         let result =
             result.map_err(|error| CliError::from_property(&args.path, namespace, error))?;
+        if !args.dry_run {
+            fs_meta::index::write_through_for_target(&args.path, namespace);
+        }
         if args.dry_run || args.print {
             output::json(&Value::Object(result), json_output)?;
         }
@@ -337,6 +432,9 @@ fn patch(namespace: &str, json_output: bool, args: PatchArgs) -> Result<(), CliE
         properties::patch(&args.path, namespace, values, &args.removes)
     };
     let result = result.map_err(|error| CliError::from_property(&args.path, namespace, error))?;
+    if !args.dry_run {
+        fs_meta::index::write_through_for_target(&args.path, namespace);
+    }
     if args.dry_run || args.print {
         output::json(&Value::Object(result), json_output)?;
     }
@@ -345,7 +443,9 @@ fn patch(namespace: &str, json_output: bool, args: PatchArgs) -> Result<(), CliE
 
 fn clear(namespace: &str, args: ClearArgs) -> Result<(), CliError> {
     properties::clear(&args.path, namespace)
-        .map_err(|error| CliError::from_property(&args.path, namespace, error))
+        .map_err(|error| CliError::from_property(&args.path, namespace, error))?;
+    fs_meta::index::write_through_for_target(&args.path, namespace);
+    Ok(())
 }
 
 fn check_key(key: &str) -> Result<(), CliError> {

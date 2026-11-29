@@ -114,6 +114,167 @@ pub fn restore_envelope(path: &Path, namespace: &str, bytes: Option<&[u8]>) -> s
     }
 }
 
+/// Fast read-only envelope lookup without opening a file descriptor on Unix.
+///
+/// Callers must have already verified that `path` is a regular file or directory
+/// (never a symlink) via `symlink_metadata`. On macOS/Linux, this performs a
+/// single `getxattr(..., XATTR_NOFOLLOW)` / `lgetxattr` syscall into a 4 KiB
+/// stack buffer for the common case.
+pub fn read_envelope_nofollow(path: &Path, namespace: &str) -> std::io::Result<Option<Vec<u8>>> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Path contains NUL byte")
+        })?;
+        let attr = attribute_name(namespace);
+        let c_name = CString::new(attr.as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Namespace contains NUL byte",
+            )
+        })?;
+
+        let mut stack_buf = [0u8; 4096];
+        let rc = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                stack_buf.as_mut_ptr().cast(),
+                stack_buf.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        if rc >= 0 {
+            return Ok(Some(stack_buf[..rc as usize].to_vec()));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOATTR) {
+            return Ok(None);
+        }
+        if err.raw_os_error() != Some(libc::ERANGE) {
+            return Err(err);
+        }
+        let size = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        if size < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOATTR) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let mut buf = vec![0u8; size as usize];
+        let rc = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOATTR) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        buf.truncate(rc as usize);
+        Ok(Some(buf))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Path contains NUL byte")
+        })?;
+        let attr = attribute_name(namespace);
+        let c_name = CString::new(attr.as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Namespace contains NUL byte",
+            )
+        })?;
+
+        let mut stack_buf = [0u8; 4096];
+        let rc = unsafe {
+            libc::lgetxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                stack_buf.as_mut_ptr().cast(),
+                stack_buf.len(),
+            )
+        };
+        if rc >= 0 {
+            return Ok(Some(stack_buf[..rc as usize].to_vec()));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENODATA) {
+            return Ok(None);
+        }
+        if err.raw_os_error() != Some(libc::ERANGE) {
+            return Err(err);
+        }
+        let size =
+            unsafe { libc::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+        if size < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENODATA) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let mut buf = vec![0u8; size as usize];
+        let rc = unsafe {
+            libc::lgetxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENODATA) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        buf.truncate(rc as usize);
+        Ok(Some(buf))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        read_envelope(path, namespace)
+    }
+}
+
+/// Fast read-only metadata lookup using [`read_envelope_nofollow`].
+pub fn read_metadata_nofollow(
+    path: &Path,
+    namespace: &str,
+) -> std::io::Result<HashMap<String, serde_json::Value>> {
+    match read_envelope_nofollow(path, namespace)? {
+        None => Ok(HashMap::new()),
+        Some(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+    }
+}
+
 /// Reads metadata without silently discarding malformed external data.
 pub fn read_metadata(
     path: &Path,

@@ -116,16 +116,26 @@ fn system_order_matches_sqlite_sort_with_filters_paging_and_stable_ids() {
 fn system_order_avoids_sqlite_sort_but_unsupported_order_keeps_it() {
     let temp = tempdir().unwrap();
     fs::write(temp.path().join("a.txt"), "a").unwrap();
+    let idx_path = temp.path().join("idx.db");
     let setup = format!(
-        "CREATE VIRTUAL TABLE files USING fs_meta(root={}, fields='rating INTEGER');",
-        sql_string(temp.path().to_str().unwrap())
+        "CREATE VIRTUAL TABLE files USING fs_meta(root={}, fields='rating INTEGER', index={});",
+        sql_string(temp.path().to_str().unwrap()),
+        sql_string(idx_path.to_str().unwrap())
     );
-    let plan = run_sqlite(temp.path(), Path::new(":memory:"), &format!("{setup} EXPLAIN QUERY PLAN SELECT * FROM files ORDER BY _created_at DESC NULLS LAST,_id ASC LIMIT 100 OFFSET 10;"));
-    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    for query in [
+        "SELECT * FROM files ORDER BY _created_at DESC NULLS LAST,_id ASC LIMIT 100 OFFSET 10;",
+        "SELECT * FROM files ORDER BY rating DESC;",
+    ] {
+        let plan = run_sqlite(
+            temp.path(),
+            Path::new(":memory:"),
+            &format!("{setup} EXPLAIN QUERY PLAN {query}"),
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{query}: {plan}");
+    }
     for order in [
         "name COLLATE NOCASE",
         "_created_at ASC NULLS LAST",
-        "rating DESC",
         "lower(name)",
     ] {
         let plan = run_sqlite(
@@ -135,6 +145,113 @@ fn system_order_avoids_sqlite_sort_but_unsupported_order_keeps_it() {
         );
         assert!(plan.contains("TEMP B-TREE"), "{plan}");
     }
+    // With index='none', custom column ORDER BY retains SQLite's TEMP B-TREE sorter.
+    let no_idx_setup = format!(
+        "CREATE VIRTUAL TABLE files USING fs_meta(root={}, fields='rating INTEGER', index='none');",
+        sql_string(temp.path().to_str().unwrap())
+    );
+    let plan = run_sqlite(
+        temp.path(),
+        Path::new(":memory:"),
+        &format!("{no_idx_setup} EXPLAIN QUERY PLAN SELECT * FROM files ORDER BY rating DESC;"),
+    );
+    assert!(plan.contains("TEMP B-TREE"), "{plan}");
+}
+
+#[test]
+fn attr_index_matches_unindexed_queries_and_tracks_updates_and_self_joins() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("space");
+    let cache = temp.path().join("cache");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&cache).unwrap();
+
+    let statuses = ["active", "review", "archived"];
+    let tags_list: [&[&str]; 4] = [&["design"], &["writing"], &["design", "urgent"], &["inbox"]];
+    for i in 0..30usize {
+        let path = root.join(format!("item-{i:02}.md"));
+        fs::write(&path, format!("content-{i}")).unwrap();
+        if i % 5 != 0 {
+            let mut map = std::collections::HashMap::new();
+            map.insert("rating".into(), serde_json::json!((i % 5) + 1));
+            map.insert(
+                "status".into(),
+                serde_json::json!(statuses[i % statuses.len()]),
+            );
+            map.insert(
+                "tags".into(),
+                serde_json::json!(tags_list[i % tags_list.len()]),
+            );
+            fs_meta::meta::write_metadata(&path, "space.eidos.test", &map).unwrap();
+        }
+    }
+
+    let root_sql = sql_string(root.to_str().unwrap());
+    let idx_sql = sql_string(cache.join("space.db").to_str().unwrap());
+    let queries = [
+        "SELECT id, rating, status FROM files WHERE is_dir = 0 AND status = 'active' ORDER BY id;",
+        "SELECT id, rating FROM files WHERE is_dir = 0 AND rating >= 4 ORDER BY rating DESC, id ASC;",
+        "SELECT id, rating FROM files WHERE is_dir = 0 AND rating IS NULL ORDER BY id;",
+        "SELECT id, rating FROM files WHERE is_dir = 0 AND rating IS NOT NULL ORDER BY rating ASC, id ASC LIMIT 8 OFFSET 2;",
+        "SELECT id, tags FROM files WHERE is_dir = 0 AND tags LIKE '%\"urgent\"%' ORDER BY id;",
+        "SELECT COUNT(*) FROM files WHERE is_dir = 0 AND status = 'active';",
+        "SELECT a.id, b.id FROM files a JOIN files b ON a.rating = b.rating WHERE a.id < b.id AND a.rating = 5 ORDER BY a.id, b.id LIMIT 10;",
+    ];
+
+    let mut unindexed_outputs = Vec::new();
+    for q in &queries {
+        let sql = format!(
+            "CREATE VIRTUAL TABLE files USING fs_meta(root={root_sql}, namespace='space.eidos.test', fields='rating INTEGER, status TEXT, tags TEXT', index='none'); {q}"
+        );
+        unindexed_outputs.push(run_sqlite(temp.path(), Path::new(":memory:"), &sql));
+    }
+
+    for (idx, q) in queries.iter().enumerate() {
+        let sql = format!(
+            "CREATE VIRTUAL TABLE files USING fs_meta(root={root_sql}, namespace='space.eidos.test', fields='rating INTEGER, status TEXT, tags TEXT', index={idx_sql}); {q}"
+        );
+        let indexed_out = run_sqlite(temp.path(), Path::new(":memory:"), &sql);
+        assert_eq!(
+            indexed_out, unindexed_outputs[idx],
+            "mismatch for query: {q}"
+        );
+    }
+
+    // External xattr update + new file + delete are picked up by incremental sync
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut updated_map = std::collections::HashMap::new();
+    updated_map.insert("rating".into(), serde_json::json!(99));
+    updated_map.insert("status".into(), serde_json::json!("active"));
+    fs_meta::meta::write_metadata(&root.join("item-01.md"), "space.eidos.test", &updated_map)
+        .unwrap();
+    fs::write(root.join("new-entry.md"), "fresh").unwrap();
+    fs::remove_file(root.join("item-02.md")).unwrap();
+
+    let after_external = run_sqlite(
+        temp.path(),
+        Path::new(":memory:"),
+        &format!(
+            "CREATE VIRTUAL TABLE files USING fs_meta(root={root_sql}, namespace='space.eidos.test', fields='rating INTEGER, status TEXT, tags TEXT', index={idx_sql});
+             SELECT id, rating FROM files WHERE rating = 99;
+             SELECT count(*) FROM files WHERE id = 'new-entry.md';
+             SELECT count(*) FROM files WHERE id = 'item-02.md';"
+        ),
+    );
+    assert_eq!(after_external, "item-01.md|99\n1\n0");
+
+    // Vtab UPDATE + COMMIT write-through & ROLLBACK isolation
+    let tx_check = run_sqlite(
+        temp.path(),
+        Path::new(":memory:"),
+        &format!(
+            "CREATE VIRTUAL TABLE files USING fs_meta(root={root_sql}, namespace='space.eidos.test', fields='rating INTEGER, status TEXT, tags TEXT', index={idx_sql});
+             BEGIN; UPDATE files SET rating = 77 WHERE id = 'item-01.md'; SELECT rating FROM files WHERE id = 'item-01.md'; ROLLBACK;
+             SELECT rating FROM files WHERE id = 'item-01.md';
+             UPDATE files SET rating = 88 WHERE id = 'item-01.md';
+             SELECT id, rating FROM files WHERE rating = 88;"
+        ),
+    );
+    assert_eq!(tx_check, "77\n99\nitem-01.md|88");
 }
 
 #[test]
@@ -641,4 +758,71 @@ SELECT id, tags, rating FROM files WHERE id = 'doc1.pdf';
     assert!(stdout.contains(
         r#""mediaType":"image/png","name":"image.png","size":"18","uri":"sub/image.png""#
     ));
+}
+
+#[test]
+fn index_preserves_predicates_and_shared_columns() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a"), "").unwrap();
+    fs::write(root.join("b"), "").unwrap();
+    let root = sql_string(root.to_str().unwrap());
+    let idx = sql_string(temp.path().join("idx").to_str().unwrap());
+    let setup = format!("CREATE VIRTUAL TABLE a USING fs_meta(root={root}, fields='rating INTEGER', index={idx});
+        CREATE VIRTUAL TABLE b USING fs_meta(root={root}, fields='rating INTEGER, tags TEXT', index={idx});");
+    let sql = format!(
+        r#"{setup}
+        UPDATE b SET tags='hello "urgent"' WHERE id='a';
+        UPDATE a SET rating=5 WHERE id='a';
+        SELECT count(*) FROM b WHERE rating='5';
+        SELECT count(*) FROM b WHERE tags LIKE '%"urgent"%';
+        SELECT count(*) FROM b WHERE rating IS (SELECT NULL);
+        SELECT count(*) FROM b WHERE size < x'01';
+        SELECT count(*) FROM b WHERE tags IS NOT NULL;
+    "#
+    );
+    assert_eq!(
+        run_sqlite(temp.path(), Path::new(":memory:"), &sql),
+        "1\n1\n1\n2\n1"
+    );
+    for args in [
+        format!("root={root},namespace='other'"),
+        format!("root={root},ignore='extra'"),
+        format!("root={}", sql_string(temp.path().to_str().unwrap())),
+    ] {
+        assert_sqlite_error(
+            temp.path(),
+            &format!("CREATE VIRTUAL TABLE c USING fs_meta({args}, index={idx});"),
+        );
+    }
+    assert_eq!(
+        run_sqlite(
+            temp.path(),
+            Path::new(":memory:"),
+            &format!("{setup} SELECT rating FROM b WHERE tags IS NOT NULL;")
+        ),
+        "5"
+    );
+}
+
+#[test]
+fn explicit_index_preserves_existing_files() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("unrelated.db");
+    let name = sql_string(path.to_str().unwrap());
+    let root = sql_string(temp.path().to_str().unwrap());
+    let sql = format!("CREATE VIRTUAL TABLE files USING fs_meta(root={root},index={name});");
+    fs::write(&path, "original").unwrap();
+    assert_sqlite_error(temp.path(), &sql);
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    fs::remove_file(&path).unwrap();
+    run_sqlite(
+        temp.path(),
+        &path,
+        "CREATE TABLE unrelated(x); INSERT INTO unrelated VALUES(42);",
+    );
+    let before = fs::read(&path).unwrap();
+    assert_sqlite_error(temp.path(), &sql);
+    assert_eq!(fs::read(&path).unwrap(), before);
 }
