@@ -838,24 +838,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9395f0f0eee849a9b707b2f06bb92a6a422090e2123bb2ef8e87a0e61892a8e"
 
 [[package]]
-name = "xmeta"
-version = "0.6.3"
-dependencies = [
- "chrono",
- "clap 4.6.7",
- "libc",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "sqlite-loadable",
- "tempfile",
- "thiserror",
- "walkdir",
- "xattr",
-]
-
-[[package]]
 name = "sqlite-loadable"
 version = "0.0.6-alpha.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -894,11 +876,8 @@ dependencies = [
 [[package]]
 name = "sqlite3ext-sys"
 version = "0.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3afdc2b3dc08f16d6eecf8aa07d19975a268603ab1cca67d3f9b4172c507cf16"
 dependencies = [
  "bindgen",
- "cc",
 ]
 
 [[package]]
@@ -1271,6 +1250,24 @@ checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
  "rustix 1.1.5",
+]
+
+[[package]]
+name = "xmeta"
+version = "0.7.0"
+dependencies = [
+ "chrono",
+ "clap 4.6.7",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlite-loadable",
+ "tempfile",
+ "thiserror",
+ "walkdir",
+ "xattr",
 ]
 
 [[package]]

@@ -83,8 +83,7 @@ xmeta schema set ./notes "rating INTEGER, status TEXT"
 
 The stored JSON is `{"version":1,"fields":[{"name":"rating","type":"INTEGER"},{"name":"status","type":"TEXT"}]}`.
 An optional `key` maps a column to a property key. The CLI and extension share
-field validation and metadata conversions; there is no second index or query
-implementation. Absent schema means no custom columns. Invalid schema, unknown
+field validation, metadata conversions and the same attribute index. Absent schema means no custom columns. Invalid schema, unknown
 versions, duplicate or reserved names, and unsupported types are errors.
 Schemas are read when connecting the virtual table; reconnect or recreate the
 table after changing declarations. Nested or ancestor schemas are not merged.
@@ -107,6 +106,12 @@ the current table's transaction journal after rebuilding its schema.
 | `namespace` | `"space.eidos.meta"`              | Attribute name used for xattr or ADS.                                                                                                                                             |
 | `ignore`    | `node_modules,target,.git,.graft` | Additional comma-separated directory/file ignore names.                                                                                                                           |
 | `on_delete` | `"clear_meta"`                    | `"clear_meta"` clears this namespace's metadata on `DELETE`, retaining the file/directory and children. `"delete_file"` removes the physical file or an empty directory.          |
+| `index` | `auto` | Check for changes before indexed scans. Use `cached` to reuse the last sync, `none` for live scans, or an explicit new file path outside the tree for a dedicated index. |
+| `index_ttl` | `0` | Milliseconds to reuse a synchronized index before the next automatic check. |
+
+Index files belong to one root, namespace and set of ignore rules. The default
+location is the user's cache directory, configurable through `XMETA_INDEX_DIR`.
+Exact path lookups always resolve the file directly.
 
 Use `root='.'` to keep a file-backed index portable when its folder moves. SQL
 string arguments decode doubled quotes: `root='O''Brien'` addresses `O'Brien`.

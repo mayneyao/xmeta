@@ -1055,3 +1055,107 @@ fn config_path_and_user_target_are_stable() {
     assert_ok(&run(cwd, &["config", "unset", "--project"]));
     assert!(!cwd.join(".xmeta.json").exists());
 }
+
+#[test]
+fn index_sync_status_clear_and_write_through() {
+    let temp = tempdir().unwrap();
+    let cwd = temp.path();
+    let space = cwd.join("space");
+    let cache_dir = cwd.join("idx-cache");
+    fs::create_dir(&space).unwrap();
+    fs::create_dir(&cache_dir).unwrap();
+    write_file(&space.join("a.md"), "alpha");
+    write_file(&space.join("b.md"), "beta");
+
+    let run_with_cache = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xmeta"))
+            .current_dir(cwd)
+            .env("HOME", cwd.join(".test-home"))
+            .env("XDG_CONFIG_HOME", cwd.join(".test-config"))
+            .env("APPDATA", cwd.join(".test-config"))
+            .env("XMETA_INDEX_DIR", &cache_dir)
+            .env_remove("FS_META_NAMESPACE")
+            .args(args)
+            .output()
+            .expect("failed to run xmeta")
+    };
+
+    let space_str = space.to_string_lossy().into_owned();
+    let a_str = space.join("a.md").to_string_lossy().into_owned();
+    let b_str = space.join("b.md").to_string_lossy().into_owned();
+
+    assert_ok(&run_with_cache(&[
+        "schema",
+        "set",
+        &space_str,
+        "rating INTEGER, status TEXT",
+    ]));
+    assert_ok(&run_with_cache(&[
+        "set",
+        &a_str,
+        "rating:=3",
+        "status=active",
+    ]));
+    assert_ok(&run_with_cache(&[
+        "set",
+        &b_str,
+        "rating:=5",
+        "status=review",
+    ]));
+
+    let st0 = run_with_cache(&["--json", "index", "status", &space_str]);
+    assert_ok(&st0);
+    assert_eq!(stdout_json(&st0)["exists"], false);
+
+    let synced = run_with_cache(&["--json", "index", "sync", &space_str]);
+    assert_ok(&synced);
+    let synced_json = stdout_json(&synced);
+    assert_eq!(synced_json["total"], 2);
+    assert_eq!(synced_json["added"], 2);
+
+    let st1 = run_with_cache(&["--json", "index", "status", &space_str]);
+    assert_ok(&st1);
+    let st1_json = stdout_json(&st1);
+    assert_eq!(st1_json["exists"], true);
+    assert_eq!(st1_json["entries"], 2);
+
+    // Query in cached mode (zero filesystem scan)
+    let q1 = run_with_cache(&[
+        "--json",
+        "query",
+        &space_str,
+        "SELECT id, rating FROM files WHERE is_dir = 0 ORDER BY rating DESC, id ASC",
+        "--index",
+        "cached",
+    ]);
+    assert_ok(&q1);
+    assert_eq!(
+        stdout_json(&q1)["rows"],
+        serde_json::json!([{"id": "b.md", "rating": 5}, {"id": "a.md", "rating": 3}])
+    );
+
+    // Write-through from `xmeta set` updates existing index immediately for cached queries
+    assert_ok(&run_with_cache(&["set", &a_str, "rating:=10"]));
+    let q2 = run_with_cache(&[
+        "--json",
+        "query",
+        &space_str,
+        "SELECT id, rating FROM files WHERE is_dir = 0 ORDER BY rating DESC, id ASC",
+        "--index",
+        "cached",
+    ]);
+    assert_ok(&q2);
+    assert_eq!(
+        stdout_json(&q2)["rows"],
+        serde_json::json!([{"id": "a.md", "rating": 10}, {"id": "b.md", "rating": 5}])
+    );
+
+    // Clear removes the index cache DB
+    let cleared = run_with_cache(&["--json", "index", "clear", &space_str]);
+    assert_ok(&cleared);
+    assert_eq!(stdout_json(&cleared)["cleared"], true);
+
+    let st2 = run_with_cache(&["--json", "index", "status", &space_str]);
+    assert_ok(&st2);
+    assert_eq!(stdout_json(&st2)["exists"], false);
+}

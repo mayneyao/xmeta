@@ -28,6 +28,14 @@ pub struct ColumnDef {
     pub storage_key: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexMode {
+    Auto,
+    Cached,
+    None,
+    Path(PathBuf),
+}
+
 #[derive(Debug, Clone)]
 pub struct VTabConfig {
     pub root: PathBuf,
@@ -36,6 +44,8 @@ pub struct VTabConfig {
     pub custom_columns: Vec<ColumnDef>,
     pub fields_explicit: bool,
     pub delete_physical_file: bool,
+    pub index_mode: IndexMode,
+    pub index_ttl_ms: u64,
 }
 
 impl VTabConfig {
@@ -51,6 +61,8 @@ impl VTabConfig {
         let mut custom_columns = Vec::new();
         let mut fields_explicit = false;
         let mut delete_physical_file = false;
+        let mut index_mode = IndexMode::Auto;
+        let mut index_ttl_ms = 0u64;
 
         for arg in raw_args {
             let trimmed = arg.trim();
@@ -128,6 +140,22 @@ impl VTabConfig {
                     "on_delete" if val.eq_ignore_ascii_case("delete_file") => {
                         delete_physical_file = true;
                     }
+                    "index" => {
+                        let lower = val.trim().to_ascii_lowercase();
+                        index_mode = match lower.as_str() {
+                            "auto" => IndexMode::Auto,
+                            "cached" => IndexMode::Cached,
+                            "none" | "off" => IndexMode::None,
+                            "" => return Err("Invalid empty 'index' argument in fs_meta".into()),
+                            _ => IndexMode::Path(PathBuf::from(&val)),
+                        };
+                    }
+                    "index_ttl" => {
+                        index_ttl_ms = val
+                            .trim()
+                            .parse::<u64>()
+                            .map_err(|_| format!("Invalid index_ttl value: {val}"))?;
+                    }
                     _ => {}
                 }
             } else {
@@ -149,6 +177,8 @@ impl VTabConfig {
             custom_columns,
             fields_explicit,
             delete_physical_file,
+            index_mode,
+            index_ttl_ms,
         })
     }
 

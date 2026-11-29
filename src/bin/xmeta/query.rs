@@ -43,10 +43,17 @@ pub fn run(namespace: &str, json_output: bool, args: QueryArgs) -> Result<(), Cl
         .to_str()
         .ok_or_else(|| CliError::invalid("query root is not UTF-8"))?;
     let db = Connection::open_in_memory().map_err(sql_error)?;
+    let ttl_arg = if args.index_ttl > 0 {
+        format!(", index_ttl={}", args.index_ttl)
+    } else {
+        String::new()
+    };
     db.execute_batch(&format!(
-        "CREATE VIRTUAL TABLE files USING fs_meta(root={}, namespace={}); PRAGMA query_only=ON;",
+        "CREATE VIRTUAL TABLE files USING fs_meta(root={}, namespace={}, index={}{}); PRAGMA query_only=ON;",
         quoted(root),
-        quoted(namespace)
+        quoted(namespace),
+        quoted(&args.index),
+        ttl_arg
     ))
     .map_err(sql_error)?;
     db.authorizer(Some(|context: AuthContext<'_>| match context.action {
