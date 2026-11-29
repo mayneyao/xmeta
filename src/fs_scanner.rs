@@ -87,7 +87,7 @@ pub fn is_safe_rel_path(rel_path: &str) -> bool {
 }
 
 /// Tests whether a file or directory name should be ignored.
-fn should_ignore(name: &str, ignore_patterns: &[String]) -> bool {
+pub(crate) fn should_ignore(name: &str, ignore_patterns: &[String]) -> bool {
     // Always ignore hidden files/directories starting with '.'
     if name.starts_with('.') {
         return true;

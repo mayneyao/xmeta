@@ -715,6 +715,12 @@ impl IndexStore {
     }
 
     pub fn upsert_path(&mut self, rel_path: &str) -> Result<(), String> {
+        if rel_path
+            .split('/')
+            .any(|name| crate::fs_scanner::should_ignore(name, &self.ignore_patterns))
+        {
+            return Ok(());
+        }
         let Some(scanned) = lookup_file_with_stat(&self.root, rel_path) else {
             let tx = self
                 .conn

@@ -53,6 +53,7 @@ cargo install --path . --locked
 | `xmeta config`                      | Show or update the default namespace configuration.                 |
 | `xmeta schema get/set/clear [PATH]` | Manage the folder's stored field declarations.                      |
 | `xmeta query [PATH] [SQL]`          | Query the folder through the bundled SQLite engine.                 |
+| `xmeta index sync/status/clear [PATH]` | Refresh, inspect, or remove the local attribute cache. |
 
 ## Folder schema
 
@@ -100,18 +101,18 @@ xmeta query ./notes "SELECT id FROM files ORDER BY id" --limit 50 --offset 50 --
 `PATH` defaults to `.`. Without `SQL`, xmeta lists file paths, sizes, and the
 root folder's custom columns. Each invocation opens a temporary in-memory
 SQLite connection, registers the existing extension, and creates `files` for
-the requested root. It does not create an index or database file.
+the requested root. The root folder's schema supplies the custom columns.
 
-Only the query root's schema defines columns for the whole recursive query;
-parent and nested folder schemas are not merged. All ordinary extension
-system columns, JSON metadata conversions, scan exclusions, and direct `id`
-lookups remain available. SQL filtering and sorting run in SQLite. Metadata is
-read on demand by the extension, not copied into a second table. General queries
-first enumerate the entire tree and collect filesystem stats; result pagination
-does not make that enumeration incremental. Equality lookups on `id` can resolve
-a path directly. Hidden names (starting with `.`), `node_modules`, `target`, and
-their descendants are excluded from general scans. Sorting or aggregation may
-read custom metadata across the whole tree.
+The default `--index auto` mode walks the tree to check for changes before
+serving indexed scans. With `--index-ttl N`, it can reuse a synchronized index
+for N milliseconds. To control freshness explicitly, run `xmeta index sync PATH`
+and query with `--index cached`. The first cached query builds the index if
+necessary. Subsequent cached scans can show files or properties that have changed
+externally until the next sync. Exact path lookups read the filesystem directly.
+
+Use `--index none` to scan without a disk cache. General scans exclude hidden
+entries and configured ignore names. Use `XMETA_INDEX_DIR` to select a cache
+directory outside the tree, and `xmeta index status PATH` to find the index file.
 
 Queries accept one read-only statement. SQL writes, `ATTACH`, `PRAGMA`,
 extension loading, and mutating functions such as `fs_meta_patch` are rejected.

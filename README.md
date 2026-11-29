@@ -12,14 +12,11 @@ such as tags, ratings, and status become typed columns.
 Metadata is stored natively in extended attributes (xattr) on macOS/Linux or NTFS
 alternate data streams (ADS) on Windows.
 
-No index database, sync daemon, or metadata sidecars. The filesystem stays the
-source of truth; SQLite is the query engine. Optional CLI configuration uses a
-JSON file; file properties and folder schemas stay in xattr / ADS.
+SQL queries can use a rebuildable local attribute index. File properties and
+folder schemas stay in native metadata.
 
 - **SQL over your files**: filter, sort, aggregate, and update files without
   writing traversal scripts.
-- **Zero duplication**: metadata lives on the file itself, so there is nothing to
-  re-index when files move.
 - **Native OS metadata**: xattr / ADS, with no external `attr` tool.
 - **Dynamic schema**: declare `tags`, `rating`, `status`, or any other property as
   a column without migrations.
@@ -184,11 +181,10 @@ xmeta query ──▶ bundled SQLite + fs_meta ──▶ filesystem stats + xatt
 SQLite app  ──▶ loadable fs_meta         ──▶ the same storage and semantics
 ```
 
-General queries enumerate the directory tree and collect filesystem stats before
-returning rows. Custom property envelopes are read on demand; equality lookups
-on `id` can resolve a path directly. Result pagination does not make directory
-enumeration incremental, and sorting or aggregation may read metadata across
-the whole tree. No persistent index is created.
+The default index checks the directory tree for changes before serving a scan.
+For repeated queries over the same snapshot, use `xmeta index sync PATH` and
+then `xmeta query PATH --index cached`. Use `--index none` for a live scan.
+Equality lookups on `id` resolve the file directly in all modes.
 
 Sorts on supported system columns (including creation time, name, size and
 path) run on the scanned entry stats before SQLite requests result properties.
